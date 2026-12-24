@@ -1,0 +1,2815 @@
+import json
+import math
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import (
+    Qt,
+    QPoint,
+    QPointF,
+    QLineF,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPolygonF,
+)
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from Functional.Contecstmenu import show_context_menu
+
+
+PROJECT_DIRECTORY = Path(r"D:\Saphire")
+SAVE_DIRECTORY = PROJECT_DIRECTORY / "Save"
+
+
+def point_to_segment_distance(point, start, end):
+    """
+    Рассчитывает расстояние от точки до отрезка.
+
+    Используется для определения ребра столешницы,
+    над которым находится указатель мыши.
+    """
+
+    point_x = point.x()
+    point_y = point.y()
+
+    start_x = start.x()
+    start_y = start.y()
+
+    end_x = end.x()
+    end_y = end.y()
+
+    segment_x = end_x - start_x
+    segment_y = end_y - start_y
+
+    segment_length_squared = (
+        segment_x * segment_x
+        + segment_y * segment_y
+    )
+
+    if segment_length_squared <= 0.000001:
+        return math.hypot(
+            point_x - start_x,
+            point_y - start_y,
+        )
+
+    projection = (
+        (point_x - start_x) * segment_x
+        + (point_y - start_y) * segment_y
+    ) / segment_length_squared
+
+    projection = max(0.0, min(1.0, projection))
+
+    nearest_x = start_x + projection * segment_x
+    nearest_y = start_y + projection * segment_y
+
+    return math.hypot(
+        point_x - nearest_x,
+        point_y - nearest_y,
+    )
+
+
+class Viewport3D(QOpenGLWidget):
+    """
+    Трёхмерная рабочая область программы Saphire.
+
+    Управление:
+
+    Левая кнопка мыши:
+    открывает меню создания столешницы.
+
+    Зажатое колесо мыши:
+    вращает трёхмерную модель.
+
+    Кнопка «R» на боковой панели:
+    включает режим задания радиуса.
+
+    Правая кнопка мыши в режиме радиуса:
+    задаёт радиус для подсвеченного ребра.
+
+    Оси X, Y и Z в левом нижнем углу
+    вращаются одновременно с моделью.
+    """
+
+    model_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self.setObjectName("Viewport3D")
+        self.setMinimumSize(400, 300)
+
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self.countertop = None
+
+        # Начальный угол поворота модели.
+        self.yaw = math.radians(-35.0)
+        self.pitch = math.radians(-55.0)
+
+        self.middle_dragging = False
+        self.last_mouse_position = QPointF()
+
+        # Режим назначения радиуса.
+        self.radius_mode = False
+
+        # Номер ребра, находящегося под мышью.
+        self.hovered_edge = None
+
+    def initializeGL(self):
+        """
+        OpenGL-контекст создаётся QOpenGLWidget автоматически.
+
+        В этой версии отрисовка выполняется через QPainter,
+        работающий внутри QOpenGLWidget.
+        """
+        pass
+
+    def resizeGL(self, width, height):
+        self.update()
+
+    def set_radius_mode(self, enabled):
+        """
+        Включает или выключает режим радиуса.
+        """
+
+        self.radius_mode = bool(enabled)
+        self.hovered_edge = None
+
+        if self.radius_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
+        self.update()
+
+    def set_countertop(self, data):
+        """
+        Создаёт столешницу по параметрам,
+        полученным из окна Contecstmenu.py.
+        """
+
+        shape = data.get("shape")
+
+        if shape == "straight":
+            width = float(data["width"])
+            depth = float(data["depth"])
+            thickness = float(data["thickness"])
+
+            outline = [
+                (0.0, 0.0),
+                (width, 0.0),
+                (width, depth),
+                (0.0, depth),
+            ]
+
+        elif shape == "l_shape":
+            left = float(data["left"])
+            right = float(data["right"])
+            depth_left = float(data["depth_left"])
+            depth_right = float(data["depth_right"])
+            thickness = float(data["thickness"])
+
+            outline = [
+                (0.0, 0.0),
+                (right, 0.0),
+                (right, depth_right),
+                (depth_left, depth_right),
+                (depth_left, left),
+                (0.0, left),
+            ]
+
+        elif shape == "u_shape":
+            left = float(data["left"])
+            center = float(data["center"])
+            right = float(data["right"])
+            depth_left = float(data["depth_left"])
+            depth_center = float(data["depth_center"])
+            depth_right = float(data["depth_right"])
+            thickness = float(data["thickness"])
+
+            outline = [
+                (0.0, 0.0),
+                (center, 0.0),
+                (center, right),
+                (center - depth_right, right),
+                (center - depth_right, depth_center),
+                (depth_left, depth_center),
+                (depth_left, left),
+                (0.0, left),
+            ]
+
+        else:
+            return
+
+        self.countertop = {
+            "shape": shape,
+            "outline": outline,
+            "thickness": thickness,
+            "parameters": dict(data),
+            "radii": {},
+        }
+
+        self.hovered_edge = None
+
+        self.update()
+        self.model_changed.emit()
+
+    def clear_countertop(self):
+        """
+        Удаляет текущую столешницу.
+        """
+
+        self.countertop = None
+        self.hovered_edge = None
+
+        self.update()
+        self.model_changed.emit()
+
+    def serialize_model(self):
+        """
+        Подготавливает модель к сохранению в JSON.
+        """
+
+        if self.countertop is None:
+            return None
+
+        radii = {}
+
+        for key, value in self.countertop.get(
+            "radii",
+            {},
+        ).items():
+            radii[str(key)] = float(value)
+
+        return {
+            "shape": self.countertop["shape"],
+            "parameters": dict(
+                self.countertop["parameters"]
+            ),
+            "radii": radii,
+        }
+
+    def load_model(self, model_data):
+        """
+        Восстанавливает модель из сохранённого файла.
+        """
+
+        if not model_data:
+            self.clear_countertop()
+            return
+
+        parameters = model_data.get("parameters")
+
+        if not isinstance(parameters, dict):
+            raise ValueError(
+                "В файле отсутствуют параметры столешницы."
+            )
+
+        self.set_countertop(parameters)
+
+        loaded_radii = model_data.get("radii", {})
+        radii = {}
+
+        if isinstance(loaded_radii, dict):
+            for key, value in loaded_radii.items():
+                try:
+                    edge_index = int(key)
+                    radius_value = float(value)
+                except (TypeError, ValueError):
+                    continue
+
+                if radius_value < 0:
+                    radius_value = 0.0
+
+                radii[edge_index] = radius_value
+
+        self.countertop["radii"] = radii
+
+        self.update()
+        self.model_changed.emit()
+
+    def transform_point(self, point):
+        """
+        Поворачивает трёхмерную точку в соответствии
+        с текущими углами положения камеры.
+        """
+
+        x, y, z = point
+
+        cos_yaw = math.cos(self.yaw)
+        sin_yaw = math.sin(self.yaw)
+
+        x_after_yaw = (
+            cos_yaw * x
+            - sin_yaw * y
+        )
+
+        y_after_yaw = (
+            sin_yaw * x
+            + cos_yaw * y
+        )
+
+        z_after_yaw = z
+
+        cos_pitch = math.cos(self.pitch)
+        sin_pitch = math.sin(self.pitch)
+
+        camera_depth = (
+            cos_pitch * y_after_yaw
+            - sin_pitch * z_after_yaw
+        )
+
+        vertical = (
+            sin_pitch * y_after_yaw
+            + cos_pitch * z_after_yaw
+        )
+
+        screen_x = x_after_yaw
+        screen_y = -vertical
+
+        return (
+            screen_x,
+            screen_y,
+            camera_depth,
+        )
+
+    def create_rounded_outline(self):
+        """
+        Создаёт контур со скруглёнными углами.
+
+        Значение радиуса задаётся для ребра.
+        Визуально скругляется угол в конце этого ребра.
+        """
+
+        if self.countertop is None:
+            return []
+
+        outline = self.countertop["outline"]
+        radii = self.countertop.get("radii", {})
+
+        if len(outline) < 3:
+            return list(outline)
+
+        rounded_points = []
+        point_count = len(outline)
+
+        for index in range(point_count):
+            previous_index = (
+                index - 1
+            ) % point_count
+
+            next_index = (
+                index + 1
+            ) % point_count
+
+            previous_point = outline[previous_index]
+            current_point = outline[index]
+            next_point = outline[next_index]
+
+            # Радиус ребра перед текущим углом.
+            radius_edge_index = previous_index
+
+            radius = float(
+                radii.get(radius_edge_index, 0.0)
+            )
+
+            if radius <= 0.0:
+                rounded_points.append(current_point)
+                continue
+
+            previous_dx = (
+                previous_point[0]
+                - current_point[0]
+            )
+
+            previous_dy = (
+                previous_point[1]
+                - current_point[1]
+            )
+
+            next_dx = (
+                next_point[0]
+                - current_point[0]
+            )
+
+            next_dy = (
+                next_point[1]
+                - current_point[1]
+            )
+
+            previous_length = math.hypot(
+                previous_dx,
+                previous_dy,
+            )
+
+            next_length = math.hypot(
+                next_dx,
+                next_dy,
+            )
+
+            if (
+                previous_length <= 0.000001
+                or next_length <= 0.000001
+            ):
+                rounded_points.append(current_point)
+                continue
+
+            previous_unit_x = (
+                previous_dx / previous_length
+            )
+
+            previous_unit_y = (
+                previous_dy / previous_length
+            )
+
+            next_unit_x = (
+                next_dx / next_length
+            )
+
+            next_unit_y = (
+                next_dy / next_length
+            )
+
+            tangent_distance = min(
+                radius,
+                previous_length * 0.45,
+                next_length * 0.45,
+            )
+
+            start_point = (
+                current_point[0]
+                + previous_unit_x * tangent_distance,
+                current_point[1]
+                + previous_unit_y * tangent_distance,
+            )
+
+            end_point = (
+                current_point[0]
+                + next_unit_x * tangent_distance,
+                current_point[1]
+                + next_unit_y * tangent_distance,
+            )
+
+            # Квадратичная кривая Безье.
+            curve_segments = 10
+
+            for step in range(curve_segments + 1):
+                t = step / curve_segments
+                inverse_t = 1.0 - t
+
+                curve_x = (
+                    inverse_t * inverse_t * start_point[0]
+                    + 2.0
+                    * inverse_t
+                    * t
+                    * current_point[0]
+                    + t * t * end_point[0]
+                )
+
+                curve_y = (
+                    inverse_t * inverse_t * start_point[1]
+                    + 2.0
+                    * inverse_t
+                    * t
+                    * current_point[1]
+                    + t * t * end_point[1]
+                )
+
+                rounded_points.append(
+                    (
+                        curve_x,
+                        curve_y,
+                    )
+                )
+
+        return rounded_points
+
+    def model_center(self):
+        """
+        Возвращает центр исходной столешницы.
+        """
+
+        if self.countertop is None:
+            return 0.0, 0.0, 0.0
+
+        outline = self.countertop["outline"]
+        thickness = self.countertop["thickness"]
+
+        minimum_x = min(
+            point[0] for point in outline
+        )
+
+        maximum_x = max(
+            point[0] for point in outline
+        )
+
+        minimum_y = min(
+            point[1] for point in outline
+        )
+
+        maximum_y = max(
+            point[1] for point in outline
+        )
+
+        center_x = (
+            minimum_x + maximum_x
+        ) / 2.0
+
+        center_y = (
+            minimum_y + maximum_y
+        ) / 2.0
+
+        center_z = -thickness / 2.0
+
+        return (
+            center_x,
+            center_y,
+            center_z,
+        )
+
+    def convert_outline_to_3d(
+        self,
+        outline,
+        z_position,
+    ):
+        """
+        Преобразует плоский контур в трёхмерные точки.
+        """
+
+        center_x, center_y, center_z = (
+            self.model_center()
+        )
+
+        result = []
+
+        for x, y in outline:
+            result.append(
+                (
+                    x - center_x,
+                    y - center_y,
+                    z_position - center_z,
+                )
+            )
+
+        return result
+
+    def build_model_geometry(self):
+        """
+        Создаёт верхнюю, нижнюю и боковые
+        поверхности столешницы.
+        """
+
+        if self.countertop is None:
+            return None
+
+        rounded_outline = self.create_rounded_outline()
+        thickness = self.countertop["thickness"]
+
+        if len(rounded_outline) < 3:
+            return None
+
+        top = self.convert_outline_to_3d(
+            rounded_outline,
+            0.0,
+        )
+
+        bottom = self.convert_outline_to_3d(
+            rounded_outline,
+            -thickness,
+        )
+
+        faces = []
+
+        faces.append(
+            {
+                "kind": "bottom",
+                "points": list(reversed(bottom)),
+                "index": 0,
+            }
+        )
+
+        faces.append(
+            {
+                "kind": "top",
+                "points": top,
+                "index": 0,
+            }
+        )
+
+        point_count = len(top)
+
+        for index in range(point_count):
+            next_index = (
+                index + 1
+            ) % point_count
+
+            faces.append(
+                {
+                    "kind": "side",
+                    "points": [
+                        top[index],
+                        top[next_index],
+                        bottom[next_index],
+                        bottom[index],
+                    ],
+                    "index": index,
+                }
+            )
+
+        all_points = top + bottom
+
+        return (
+            faces,
+            all_points,
+            top,
+        )
+
+    def calculate_projection(self, all_points):
+        """
+        Рассчитывает масштаб и положение модели
+        внутри рабочей области.
+        """
+
+        transformed = [
+            self.transform_point(point)
+            for point in all_points
+        ]
+
+        minimum_x = min(
+            point[0] for point in transformed
+        )
+
+        maximum_x = max(
+            point[0] for point in transformed
+        )
+
+        minimum_y = min(
+            point[1] for point in transformed
+        )
+
+        maximum_y = max(
+            point[1] for point in transformed
+        )
+
+        range_x = max(
+            maximum_x - minimum_x,
+            1.0,
+        )
+
+        range_y = max(
+            maximum_y - minimum_y,
+            1.0,
+        )
+
+        available_width = max(
+            self.width() - 170.0,
+            100.0,
+        )
+
+        available_height = max(
+            self.height() - 125.0,
+            100.0,
+        )
+
+        scale_x = (
+            available_width / range_x
+        )
+
+        scale_y = (
+            available_height / range_y
+        )
+
+        scale = min(
+            scale_x,
+            scale_y,
+        )
+
+        projected_center_x = (
+            minimum_x + maximum_x
+        ) / 2.0
+
+        projected_center_y = (
+            minimum_y + maximum_y
+        ) / 2.0
+
+        viewport_center_x = (
+            self.width() / 2.0
+        )
+
+        viewport_center_y = (
+            self.height() / 2.0 - 4.0
+        )
+
+        return {
+            "scale": scale,
+            "model_center_x": projected_center_x,
+            "model_center_y": projected_center_y,
+            "viewport_center_x": viewport_center_x,
+            "viewport_center_y": viewport_center_y,
+        }
+
+    def project_point(
+        self,
+        point,
+        projection,
+    ):
+        """
+        Преобразует трёхмерную точку
+        в координаты экрана.
+        """
+
+        transformed_x, transformed_y, depth = (
+            self.transform_point(point)
+        )
+
+        screen_x = (
+            projection["viewport_center_x"]
+            + (
+                transformed_x
+                - projection["model_center_x"]
+            )
+            * projection["scale"]
+        )
+
+        screen_y = (
+            projection["viewport_center_y"]
+            + (
+                transformed_y
+                - projection["model_center_y"]
+            )
+            * projection["scale"]
+        )
+
+        return (
+            QPointF(screen_x, screen_y),
+            depth,
+        )
+
+    def get_original_projected_outline(self):
+        """
+        Возвращает исходные рёбра столешницы
+        в экранных координатах.
+
+        Эти рёбра используются для выбора радиуса.
+        """
+
+        geometry = self.build_model_geometry()
+
+        if geometry is None:
+            return []
+
+        _faces, all_points, _top = geometry
+
+        projection = self.calculate_projection(
+            all_points
+        )
+
+        original_outline = (
+            self.countertop["outline"]
+        )
+
+        original_top = self.convert_outline_to_3d(
+            original_outline,
+            0.0,
+        )
+
+        projected_points = []
+
+        for point in original_top:
+            projected_point, _depth = (
+                self.project_point(
+                    point,
+                    projection,
+                )
+            )
+
+            projected_points.append(
+                projected_point
+            )
+
+        return projected_points
+
+    def find_edge_at_position(self, position):
+        """
+        Находит ближайшее ребро столешницы.
+        """
+
+        projected_points = (
+            self.get_original_projected_outline()
+        )
+
+        if len(projected_points) < 2:
+            return None
+
+        nearest_edge = None
+        nearest_distance = 14.0
+
+        point_count = len(projected_points)
+
+        for index in range(point_count):
+            next_index = (
+                index + 1
+            ) % point_count
+
+            distance = point_to_segment_distance(
+                position,
+                projected_points[index],
+                projected_points[next_index],
+            )
+
+            if distance < nearest_distance:
+                nearest_distance = distance
+                nearest_edge = index
+
+        return nearest_edge
+
+    def set_edge_radius(self, edge_index):
+        """
+        Открывает окно ввода радиуса
+        для выбранного ребра.
+        """
+
+        if self.countertop is None:
+            return
+
+        thickness = int(
+            round(
+                self.countertop["thickness"]
+            )
+        )
+
+        maximum_radius = max(
+            thickness,
+            1,
+        )
+
+        current_radius = int(
+            round(
+                self.countertop.get(
+                    "radii",
+                    {},
+                ).get(
+                    edge_index,
+                    0.0,
+                )
+            )
+        )
+
+        radius, accepted = QInputDialog.getInt(
+            self,
+            "Радиус столешницы",
+            (
+                f"Радиус для ребра №{edge_index + 1}:\n"
+                f"Допустимое значение: от 0 до "
+                f"{maximum_radius}"
+            ),
+            current_radius,
+            0,
+            maximum_radius,
+            1,
+        )
+
+        if not accepted:
+            return
+
+        if radius == 0:
+            self.countertop["radii"].pop(
+                edge_index,
+                None,
+            )
+        else:
+            self.countertop["radii"][
+                edge_index
+            ] = float(radius)
+
+        self.update()
+        self.model_changed.emit()
+
+    def draw_countertop(self, painter):
+        """
+        Рисует столешницу.
+
+        Поверхности сортируются от дальних
+        к ближним. Это исправляет обратный
+        порядок отображения граней.
+        """
+
+        geometry = self.build_model_geometry()
+
+        if geometry is None:
+            return
+
+        faces, all_points, top_points_3d = geometry
+
+        projection = self.calculate_projection(
+            all_points
+        )
+
+        prepared_faces = []
+
+        for face in faces:
+            polygon_points = []
+            depths = []
+
+            for point in face["points"]:
+                projected_point, depth = (
+                    self.project_point(
+                        point,
+                        projection,
+                    )
+                )
+
+                polygon_points.append(
+                    projected_point
+                )
+
+                depths.append(depth)
+
+            average_depth = (
+                sum(depths) / len(depths)
+            )
+
+            prepared_faces.append(
+                {
+                    "kind": face["kind"],
+                    "index": face["index"],
+                    "polygon": QPolygonF(
+                        polygon_points
+                    ),
+                    "depth": average_depth,
+                }
+            )
+
+        # Исправленный порядок:
+        # дальние грани рисуются первыми,
+        # ближние грани рисуются последними.
+        prepared_faces.sort(
+            key=lambda face: face["depth"]
+        )
+
+        side_colors = [
+            QColor("#a9784a"),
+            QColor("#94653d"),
+            QColor("#b58250"),
+            QColor("#875936"),
+            QColor("#a46e42"),
+            QColor("#79502f"),
+            QColor("#b47d4b"),
+            QColor("#8d5e38"),
+        ]
+
+        outline_pen = QPen(
+            QColor("#4c3828")
+        )
+
+        outline_pen.setWidthF(1.15)
+
+        for face in prepared_faces:
+            if face["kind"] == "top":
+                polygon_rect = (
+                    face["polygon"].boundingRect()
+                )
+
+                top_gradient = QLinearGradient(
+                    polygon_rect.topLeft(),
+                    polygon_rect.bottomRight(),
+                )
+
+                top_gradient.setColorAt(
+                    0.0,
+                    QColor("#e4c49c"),
+                )
+
+                top_gradient.setColorAt(
+                    0.55,
+                    QColor("#d1a875"),
+                )
+
+                top_gradient.setColorAt(
+                    1.0,
+                    QColor("#bd8e5c"),
+                )
+
+                painter.setBrush(top_gradient)
+
+            elif face["kind"] == "bottom":
+                painter.setBrush(
+                    QColor("#6f4b30")
+                )
+
+            else:
+                color_index = (
+                    face["index"]
+                    % len(side_colors)
+                )
+
+                painter.setBrush(
+                    side_colors[color_index]
+                )
+
+            painter.setPen(outline_pen)
+            painter.drawPolygon(
+                face["polygon"]
+            )
+
+        # Верхний контур рисуется повторно,
+        # чтобы форма была хорошо различима.
+        projected_top_points = []
+
+        for point in top_points_3d:
+            projected_point, _depth = (
+                self.project_point(
+                    point,
+                    projection,
+                )
+            )
+
+            projected_top_points.append(
+                projected_point
+            )
+
+        top_outline_pen = QPen(
+            QColor("#483224")
+        )
+
+        top_outline_pen.setWidthF(1.35)
+
+        painter.setPen(top_outline_pen)
+        painter.setBrush(
+            Qt.BrushStyle.NoBrush
+        )
+
+        painter.drawPolygon(
+            QPolygonF(projected_top_points)
+        )
+
+    def draw_radius_selection(self, painter):
+        """
+        Подсвечивает ребро в режиме радиуса.
+        """
+
+        if not self.radius_mode:
+            return
+
+        if self.countertop is None:
+            return
+
+        projected_points = (
+            self.get_original_projected_outline()
+        )
+
+        if len(projected_points) < 2:
+            return
+
+        instruction_font = QFont(
+            "Segoe UI",
+            10,
+        )
+
+        instruction_font.setBold(True)
+
+        painter.setFont(instruction_font)
+        painter.setPen(
+            QColor("#17345d")
+        )
+
+        painter.drawText(
+            QPointF(18.0, 28.0),
+            (
+                "Режим радиуса: наведите мышь на ребро "
+                "и нажмите правую кнопку"
+            ),
+        )
+
+        if self.hovered_edge is None:
+            return
+
+        point_count = len(projected_points)
+
+        start = projected_points[
+            self.hovered_edge
+        ]
+
+        end = projected_points[
+            (self.hovered_edge + 1)
+            % point_count
+        ]
+
+        glow_pen = QPen(
+            QColor(255, 255, 255, 210)
+        )
+
+        glow_pen.setWidthF(7.0)
+
+        painter.setPen(glow_pen)
+        painter.drawLine(
+            QLineF(start, end)
+        )
+
+        selection_pen = QPen(
+            QColor("#ff6b00")
+        )
+
+        selection_pen.setWidthF(4.0)
+
+        painter.setPen(selection_pen)
+        painter.drawLine(
+            QLineF(start, end)
+        )
+
+        painter.setBrush(
+            QColor("#ff6b00")
+        )
+
+        painter.drawEllipse(
+            start,
+            4.5,
+            4.5,
+        )
+
+        painter.drawEllipse(
+            end,
+            4.5,
+            4.5,
+        )
+
+    @staticmethod
+    def normalize_vector(x, y):
+        """
+        Нормализует двухмерный вектор.
+        """
+
+        length = math.sqrt(
+            x * x + y * y
+        )
+
+        if length < 0.000001:
+            return 0.0, 0.0
+
+        return (
+            x / length,
+            y / length,
+        )
+
+    def axis_screen_vector(self, vector):
+        """
+        Преобразует направление трёхмерной оси
+        в экранный вектор.
+        """
+
+        transformed_x, transformed_y, _depth = (
+            self.transform_point(vector)
+        )
+
+        return self.normalize_vector(
+            transformed_x,
+            transformed_y,
+        )
+
+    def draw_axis_arrow(
+        self,
+        painter,
+        origin,
+        direction,
+        length,
+        color,
+        label,
+    ):
+        """
+        Рисует одну ось со стрелкой и подписью.
+        """
+
+        direction_x, direction_y = direction
+
+        end = QPointF(
+            origin.x()
+            + direction_x * length,
+            origin.y()
+            + direction_y * length,
+        )
+
+        pen = QPen(color)
+        pen.setWidthF(2.4)
+
+        painter.setPen(pen)
+        painter.setBrush(color)
+
+        painter.drawLine(
+            QLineF(origin, end)
+        )
+
+        arrow_length = 7.0
+        arrow_width = 3.6
+
+        back_x = (
+            end.x()
+            - direction_x * arrow_length
+        )
+
+        back_y = (
+            end.y()
+            - direction_y * arrow_length
+        )
+
+        perpendicular_x = -direction_y
+        perpendicular_y = direction_x
+
+        arrow = QPolygonF(
+            [
+                end,
+                QPointF(
+                    back_x
+                    + perpendicular_x
+                    * arrow_width,
+                    back_y
+                    + perpendicular_y
+                    * arrow_width,
+                ),
+                QPointF(
+                    back_x
+                    - perpendicular_x
+                    * arrow_width,
+                    back_y
+                    - perpendicular_y
+                    * arrow_width,
+                ),
+            ]
+        )
+
+        painter.drawPolygon(arrow)
+
+        label_font = QFont(
+            "Segoe UI",
+            8,
+        )
+
+        label_font.setBold(True)
+
+        painter.setFont(label_font)
+        painter.setPen(color)
+
+        if direction_x >= 0:
+            label_offset_x = 6.0
+        else:
+            label_offset_x = -12.0
+
+        if direction_y <= 0:
+            label_offset_y = -5.0
+        else:
+            label_offset_y = 12.0
+
+        painter.drawText(
+            QPointF(
+                end.x() + label_offset_x,
+                end.y() + label_offset_y,
+            ),
+            label,
+        )
+
+    def draw_axes(self, painter):
+        """
+        Рисует оси X, Y и Z
+        в левом нижнем углу.
+        """
+
+        origin = QPointF(
+            45.0,
+            self.height() - 48.0,
+        )
+
+        x_direction = (
+            self.axis_screen_vector(
+                (1.0, 0.0, 0.0)
+            )
+        )
+
+        y_direction = (
+            self.axis_screen_vector(
+                (0.0, 1.0, 0.0)
+            )
+        )
+
+        z_direction = (
+            self.axis_screen_vector(
+                (0.0, 0.0, 1.0)
+            )
+        )
+
+        self.draw_axis_arrow(
+            painter,
+            origin,
+            x_direction,
+            31.0,
+            QColor("#e53935"),
+            "X",
+        )
+
+        self.draw_axis_arrow(
+            painter,
+            origin,
+            y_direction,
+            31.0,
+            QColor("#19a83c"),
+            "Y",
+        )
+
+        self.draw_axis_arrow(
+            painter,
+            origin,
+            z_direction,
+            31.0,
+            QColor("#168bb8"),
+            "Z",
+        )
+
+        painter.setPen(
+            QPen(
+                QColor("#26384b"),
+                1.0,
+            )
+        )
+
+        painter.setBrush(
+            QColor("#ffffff")
+        )
+
+        painter.drawEllipse(
+            origin,
+            3.2,
+            3.2,
+        )
+
+    def draw_empty_message(self, painter):
+        """
+        Показывает подсказку, если модель ещё не создана.
+        """
+
+        if self.countertop is not None:
+            return
+
+        title_font = QFont(
+            "Segoe UI",
+            15,
+        )
+
+        title_font.setBold(True)
+
+        painter.setFont(title_font)
+        painter.setPen(
+            QColor(35, 70, 105, 170)
+        )
+
+        title = "Трёхмерная рабочая область"
+
+        title_rect = painter.fontMetrics().boundingRect(
+            title
+        )
+
+        title_x = (
+            self.width() - title_rect.width()
+        ) / 2.0
+
+        title_y = (
+            self.height() / 2.0 - 10.0
+        )
+
+        painter.drawText(
+            QPointF(title_x, title_y),
+            title,
+        )
+
+        description_font = QFont(
+            "Segoe UI",
+            10,
+        )
+
+        painter.setFont(description_font)
+        painter.setPen(
+            QColor(50, 85, 120, 150)
+        )
+
+        description = (
+            "Нажмите кнопку столешницы слева "
+            "или щёлкните по рабочей области"
+        )
+
+        description_rect = (
+            painter.fontMetrics().boundingRect(
+                description
+            )
+        )
+
+        description_x = (
+            self.width()
+            - description_rect.width()
+        ) / 2.0
+
+        painter.drawText(
+            QPointF(
+                description_x,
+                title_y + 28.0,
+            ),
+            description,
+        )
+
+    def paintGL(self):
+        """
+        Рисует фон, модель, выделение ребра и оси.
+        """
+
+        painter = QPainter(self)
+
+        painter.setRenderHint(
+            QPainter.RenderHint.Antialiasing,
+            True,
+        )
+
+        background = QLinearGradient(
+            0,
+            0,
+            0,
+            self.height(),
+        )
+
+        background.setColorAt(
+            0.0,
+            QColor("#6fa9dd"),
+        )
+
+        background.setColorAt(
+            0.48,
+            QColor("#add0ec"),
+        )
+
+        background.setColorAt(
+            0.78,
+            QColor("#dcebf7"),
+        )
+
+        background.setColorAt(
+            1.0,
+            QColor("#fbfdff"),
+        )
+
+        painter.fillRect(
+            self.rect(),
+            background,
+        )
+
+        self.draw_empty_message(painter)
+
+        if self.countertop is not None:
+            self.draw_countertop(painter)
+
+        self.draw_radius_selection(painter)
+        self.draw_axes(painter)
+
+        painter.end()
+
+    def mousePressEvent(self, event):
+        """
+        Обрабатывает кнопки мыши.
+        """
+
+        if (
+            event.button()
+            == Qt.MouseButton.MiddleButton
+        ):
+            self.middle_dragging = True
+            self.last_mouse_position = (
+                event.position()
+            )
+
+            self.setCursor(
+                Qt.CursorShape.ClosedHandCursor
+            )
+
+            event.accept()
+            return
+
+        if (
+            event.button()
+            == Qt.MouseButton.RightButton
+            and self.radius_mode
+        ):
+            if self.countertop is None:
+                QMessageBox.information(
+                    self,
+                    "Радиус",
+                    (
+                        "Сначала создайте или откройте "
+                        "столешницу."
+                    ),
+                )
+
+                event.accept()
+                return
+
+            edge_index = self.find_edge_at_position(
+                event.position()
+            )
+
+            if edge_index is None:
+                QMessageBox.information(
+                    self,
+                    "Радиус",
+                    (
+                        "Наведите указатель на нужное "
+                        "ребро столешницы и нажмите "
+                        "правую кнопку мыши."
+                    ),
+                )
+
+                event.accept()
+                return
+
+            self.hovered_edge = edge_index
+            self.set_edge_radius(edge_index)
+
+            event.accept()
+            return
+
+        if (
+            event.button()
+            == Qt.MouseButton.LeftButton
+        ):
+            if self.radius_mode:
+                event.accept()
+                return
+
+            global_position = self.mapToGlobal(
+                event.position().toPoint()
+            )
+
+            show_context_menu(
+                self,
+                global_position,
+            )
+
+            event.accept()
+            return
+
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        """
+        Вращает модель или отслеживает выбранное ребро.
+        """
+
+        if (
+            self.middle_dragging
+            and event.buttons()
+            & Qt.MouseButton.MiddleButton
+        ):
+            current_position = event.position()
+
+            delta_x = (
+                current_position.x()
+                - self.last_mouse_position.x()
+            )
+
+            delta_y = (
+                current_position.y()
+                - self.last_mouse_position.y()
+            )
+
+            self.yaw += math.radians(
+                delta_x * 0.65
+            )
+
+            self.pitch += math.radians(
+                delta_y * 0.65
+            )
+
+            minimum_pitch = math.radians(
+                -89.0
+            )
+
+            maximum_pitch = math.radians(
+                89.0
+            )
+
+            self.pitch = max(
+                minimum_pitch,
+                min(
+                    maximum_pitch,
+                    self.pitch,
+                ),
+            )
+
+            self.last_mouse_position = (
+                current_position
+            )
+
+            self.update()
+
+            event.accept()
+            return
+
+        if self.radius_mode:
+            new_hovered_edge = (
+                self.find_edge_at_position(
+                    event.position()
+                )
+            )
+
+            if (
+                new_hovered_edge
+                != self.hovered_edge
+            ):
+                self.hovered_edge = (
+                    new_hovered_edge
+                )
+
+                self.update()
+
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        """
+        Завершает вращение модели.
+        """
+
+        if (
+            event.button()
+            == Qt.MouseButton.MiddleButton
+        ):
+            self.middle_dragging = False
+
+            if self.radius_mode:
+                self.setCursor(
+                    Qt.CursorShape.CrossCursor
+                )
+            else:
+                self.setCursor(
+                    Qt.CursorShape.ArrowCursor
+                )
+
+            event.accept()
+            return
+
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        """
+        Убирает подсветку ребра,
+        когда мышь покидает рабочую область.
+        """
+
+        if self.radius_mode:
+            self.hovered_edge = None
+            self.update()
+
+        super().leaveEvent(event)
+
+
+class SidePanel(QFrame):
+    """
+    Левая панель инструментов.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self.setObjectName("SidePanel")
+        self.setFixedWidth(62)
+
+        layout = QVBoxLayout(self)
+
+        layout.setContentsMargins(
+            8,
+            8,
+            8,
+            8,
+        )
+
+        layout.setSpacing(10)
+
+        self.countertop_button = (
+            self.create_tool_button(
+                "▱",
+                "Создать столешницу",
+                checkable=False,
+            )
+        )
+
+        self.select_button = (
+            self.create_tool_button(
+                "↖",
+                "Выбор объектов",
+                checkable=True,
+            )
+        )
+
+        self.radius_button = (
+            self.create_tool_button(
+                "R",
+                "Задать радиус ребра",
+                checkable=True,
+            )
+        )
+
+        self.settings_button = (
+            self.create_tool_button(
+                "⚙",
+                "Настройки инструмента",
+                checkable=False,
+            )
+        )
+
+        layout.addWidget(
+            self.countertop_button
+        )
+
+        layout.addWidget(
+            self.select_button
+        )
+
+        layout.addWidget(
+            self.radius_button
+        )
+
+        layout.addWidget(
+            self.settings_button
+        )
+
+        layout.addStretch(1)
+
+    @staticmethod
+    def create_tool_button(
+        text,
+        tooltip,
+        checkable=False,
+    ):
+        """
+        Создаёт кнопку боковой панели.
+        """
+
+        button = QToolButton()
+
+        button.setText(text)
+        button.setToolTip(tooltip)
+        button.setCheckable(checkable)
+        button.setFixedSize(44, 44)
+
+        button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+
+        font = QFont(
+            "Segoe UI Symbol",
+            17,
+        )
+
+        font.setBold(
+            text == "R"
+        )
+
+        button.setFont(font)
+
+        return button
+
+
+class TopPanel(QFrame):
+    """
+    Верхняя панель программы.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self.setObjectName("TopPanel")
+        self.setFixedHeight(48)
+
+        layout = QHBoxLayout(self)
+
+        layout.setContentsMargins(
+            8,
+            5,
+            8,
+            5,
+        )
+
+        layout.setSpacing(2)
+
+        self.save_button = (
+            self.create_menu_button(
+                "Сохранить"
+            )
+        )
+
+        self.open_button = (
+            self.create_menu_button(
+                "Открыть"
+            )
+        )
+
+        self.estimate_button = (
+            self.create_menu_button(
+                "Смета"
+            )
+        )
+
+        self.cutting_button = (
+            self.create_menu_button(
+                "Раскрой"
+            )
+        )
+
+        self.documents_button = (
+            self.create_menu_button(
+                "Документы ИП"
+            )
+        )
+
+        self.database_button = (
+            self.create_menu_button(
+                "База"
+            )
+        )
+
+        self.database_button.setCheckable(True)
+
+        layout.addWidget(
+            self.save_button
+        )
+
+        layout.addWidget(
+            self.open_button
+        )
+
+        layout.addWidget(
+            self.estimate_button
+        )
+
+        layout.addWidget(
+            self.cutting_button
+        )
+
+        layout.addWidget(
+            self.documents_button
+        )
+
+        layout.addWidget(
+            self.database_button
+        )
+
+        layout.addStretch(1)
+
+        contract_label = QLabel(
+            "№ договора:"
+        )
+
+        contract_label.setObjectName(
+            "ContractLabel"
+        )
+
+        layout.addWidget(contract_label)
+
+        self.contract_edit = QLineEdit()
+
+        self.contract_edit.setObjectName(
+            "ContractEdit"
+        )
+
+        self.contract_edit.setPlaceholderText(
+            "Введите номер"
+        )
+
+        self.contract_edit.setMaximumWidth(160)
+        self.contract_edit.setFixedHeight(31)
+
+        layout.addWidget(
+            self.contract_edit
+        )
+
+    @staticmethod
+    def create_menu_button(text):
+        """
+        Создаёт кнопку верхней панели.
+        """
+
+        button = QPushButton(text)
+
+        button.setObjectName(
+            "MenuButton"
+        )
+
+        button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+
+        button.setMinimumHeight(32)
+
+        return button
+
+
+class BaseView(QFrame):
+    """
+    Страница «База».
+
+    Сейчас на ней отображается информация
+    о созданной столешнице и её периметре.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self.setObjectName("BaseView")
+
+        layout = QVBoxLayout(self)
+
+        layout.setContentsMargins(
+            30,
+            24,
+            30,
+            24,
+        )
+
+        layout.setSpacing(14)
+
+        title = QLabel("Распил")
+        title.setObjectName("BaseTitle")
+
+        layout.addWidget(title)
+
+        self.shape_label = QLabel(
+            "Столешница не создана"
+        )
+
+        self.shape_label.setObjectName(
+            "BaseInformation"
+        )
+
+        layout.addWidget(
+            self.shape_label
+        )
+
+        self.perimeter_label = QLabel(
+            "Периметр: 0"
+        )
+
+        self.perimeter_label.setObjectName(
+            "BasePerimeter"
+        )
+
+        layout.addWidget(
+            self.perimeter_label
+        )
+
+        self.thickness_label = QLabel(
+            "Толщина: 0"
+        )
+
+        self.thickness_label.setObjectName(
+            "BaseInformation"
+        )
+
+        layout.addWidget(
+            self.thickness_label
+        )
+
+        self.radius_label = QLabel(
+            "Скругления: отсутствуют"
+        )
+
+        self.radius_label.setObjectName(
+            "BaseInformation"
+        )
+
+        self.radius_label.setWordWrap(True)
+
+        layout.addWidget(
+            self.radius_label
+        )
+
+        layout.addStretch(1)
+
+    @staticmethod
+    def calculate_perimeter(outline):
+        """
+        Рассчитывает периметр замкнутого контура.
+        """
+
+        if len(outline) < 2:
+            return 0.0
+
+        perimeter = 0.0
+
+        for index in range(len(outline)):
+            next_index = (
+                index + 1
+            ) % len(outline)
+
+            current_point = outline[index]
+            next_point = outline[next_index]
+
+            perimeter += math.hypot(
+                next_point[0]
+                - current_point[0],
+                next_point[1]
+                - current_point[1],
+            )
+
+        return perimeter
+
+    def update_from_viewport(self, viewport):
+        """
+        Обновляет информацию по текущей модели.
+        """
+
+        countertop = viewport.countertop
+
+        if countertop is None:
+            self.shape_label.setText(
+                "Столешница не создана"
+            )
+
+            self.perimeter_label.setText(
+                "Периметр: 0"
+            )
+
+            self.thickness_label.setText(
+                "Толщина: 0"
+            )
+
+            self.radius_label.setText(
+                "Скругления: отсутствуют"
+            )
+
+            return
+
+        shape_names = {
+            "straight": "Прямая столешница",
+            "l_shape": "Г-образная столешница",
+            "u_shape": "П-образная столешница",
+        }
+
+        shape_name = shape_names.get(
+            countertop["shape"],
+            "Столешница",
+        )
+
+        rounded_outline = (
+            viewport.create_rounded_outline()
+        )
+
+        perimeter = self.calculate_perimeter(
+            rounded_outline
+        )
+
+        thickness = countertop["thickness"]
+
+        self.shape_label.setText(
+            f"Форма: {shape_name}"
+        )
+
+        self.perimeter_label.setText(
+            f"Периметр: {perimeter:.2f}"
+        )
+
+        self.thickness_label.setText(
+            f"Толщина: {thickness:g}"
+        )
+
+        radii = countertop.get(
+            "radii",
+            {},
+        )
+
+        active_radii = []
+
+        for edge_index in sorted(radii):
+            radius = radii[edge_index]
+
+            if radius > 0:
+                active_radii.append(
+                    (
+                        f"ребро {edge_index + 1} — "
+                        f"R{radius:g}"
+                    )
+                )
+
+        if active_radii:
+            self.radius_label.setText(
+                "Скругления: "
+                + ", ".join(active_radii)
+            )
+        else:
+            self.radius_label.setText(
+                "Скругления: отсутствуют"
+            )
+
+
+class MainWindow(QMainWindow):
+    """
+    Главное окно программы Saphire.
+    """
+
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle("Saphire")
+        self.resize(1200, 600)
+        self.setMinimumSize(800, 450)
+
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+
+        self.create_interface()
+        self.connect_buttons()
+        self.apply_styles()
+        self.center_on_screen()
+
+    def create_interface(self):
+        """
+        Создаёт интерфейс главного окна.
+        """
+
+        central_widget = QWidget()
+
+        central_widget.setObjectName(
+            "CentralWidget"
+        )
+
+        self.setCentralWidget(
+            central_widget
+        )
+
+        main_layout = QHBoxLayout(
+            central_widget
+        )
+
+        main_layout.setContentsMargins(
+            10,
+            10,
+            10,
+            10,
+        )
+
+        main_layout.setSpacing(10)
+
+        self.side_panel = SidePanel()
+
+        main_layout.addWidget(
+            self.side_panel
+        )
+
+        right_container = QWidget()
+
+        right_container.setObjectName(
+            "RightContainer"
+        )
+
+        right_layout = QVBoxLayout(
+            right_container
+        )
+
+        right_layout.setContentsMargins(
+            0,
+            0,
+            0,
+            0,
+        )
+
+        right_layout.setSpacing(10)
+
+        self.top_panel = TopPanel()
+
+        right_layout.addWidget(
+            self.top_panel
+        )
+
+        self.pages = QStackedWidget()
+
+        self.pages.setObjectName(
+            "Pages"
+        )
+
+        self.viewport = Viewport3D()
+        self.base_view = BaseView()
+
+        self.pages.addWidget(
+            self.viewport
+        )
+
+        self.pages.addWidget(
+            self.base_view
+        )
+
+        self.pages.setCurrentWidget(
+            self.viewport
+        )
+
+        right_layout.addWidget(
+            self.pages,
+            1,
+        )
+
+        main_layout.addWidget(
+            right_container,
+            1,
+        )
+
+    def connect_buttons(self):
+        """
+        Подключает кнопки к рабочим функциям.
+        """
+
+        self.side_panel.countertop_button.clicked.connect(
+            self.open_countertop_menu
+        )
+
+        self.side_panel.radius_button.toggled.connect(
+            self.viewport.set_radius_mode
+        )
+
+        self.top_panel.save_button.clicked.connect(
+            self.save_project
+        )
+
+        self.top_panel.open_button.clicked.connect(
+            self.open_project
+        )
+
+        self.top_panel.database_button.toggled.connect(
+            self.switch_base_page
+        )
+
+        self.viewport.model_changed.connect(
+            self.update_base_information
+        )
+
+        self.top_panel.estimate_button.clicked.connect(
+            self.show_future_function_message
+        )
+
+        self.top_panel.cutting_button.clicked.connect(
+            self.show_future_function_message
+        )
+
+        self.top_panel.documents_button.clicked.connect(
+            self.show_future_function_message
+        )
+
+    def open_countertop_menu(
+        self,
+        _checked=False,
+    ):
+        """
+        Открывает меню создания столешницы
+        справа от кнопки боковой панели.
+        """
+
+        self.pages.setCurrentWidget(
+            self.viewport
+        )
+
+        self.top_panel.database_button.blockSignals(
+            True
+        )
+
+        self.top_panel.database_button.setChecked(
+            False
+        )
+
+        self.top_panel.database_button.blockSignals(
+            False
+        )
+
+        button = (
+            self.side_panel.countertop_button
+        )
+
+        menu_position = button.mapToGlobal(
+            QPoint(
+                button.width() + 8,
+                0,
+            )
+        )
+
+        show_context_menu(
+            self.viewport,
+            menu_position,
+        )
+
+    def switch_base_page(self, checked):
+        """
+        Переключает трёхмерную область
+        и страницу «База».
+        """
+
+        if checked:
+            self.update_base_information()
+
+            self.pages.setCurrentWidget(
+                self.base_view
+            )
+
+            self.top_panel.database_button.setText(
+                "Вернуться в 3D"
+            )
+        else:
+            self.pages.setCurrentWidget(
+                self.viewport
+            )
+
+            self.top_panel.database_button.setText(
+                "База"
+            )
+
+    def update_base_information(self):
+        """
+        Обновляет страницу базы.
+        """
+
+        self.base_view.update_from_viewport(
+            self.viewport
+        )
+
+    def show_future_function_message(self):
+        """
+        Сообщение для разделов,
+        которые будут реализованы позднее.
+        """
+
+        sender = self.sender()
+
+        if isinstance(sender, QPushButton):
+            button_name = sender.text()
+        else:
+            button_name = "Раздел"
+
+        QMessageBox.information(
+            self,
+            button_name,
+            (
+                f"Функция «{button_name}» "
+                f"будет добавлена позднее."
+            ),
+        )
+
+    @staticmethod
+    def get_next_save_number():
+        """
+        Находит следующий свободный номер проекта.
+        """
+
+        SAVE_DIRECTORY.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        maximum_number = 0
+
+        for file_path in SAVE_DIRECTORY.glob(
+            "*.txt"
+        ):
+            try:
+                file_number = int(
+                    file_path.stem
+                )
+            except ValueError:
+                continue
+
+            maximum_number = max(
+                maximum_number,
+                file_number,
+            )
+
+        return maximum_number + 1
+
+    def save_project(self):
+        """
+        Сохраняет проект в папку D:\\Saphire\\Save.
+
+        Название файла назначается автоматически:
+        1.txt, 2.txt, 3.txt и так далее.
+        """
+
+        try:
+            SAVE_DIRECTORY.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            save_number = (
+                self.get_next_save_number()
+            )
+
+            save_path = (
+                SAVE_DIRECTORY
+                / f"{save_number}.txt"
+            )
+
+            project_data = {
+                "application": "Saphire",
+                "format_version": 1,
+                "contract_number": (
+                    self.top_panel
+                    .contract_edit
+                    .text()
+                    .strip()
+                ),
+                "camera": {
+                    "yaw": self.viewport.yaw,
+                    "pitch": self.viewport.pitch,
+                },
+                "model": (
+                    self.viewport.serialize_model()
+                ),
+            }
+
+            with save_path.open(
+                "w",
+                encoding="utf-8",
+            ) as file:
+                json.dump(
+                    project_data,
+                    file,
+                    ensure_ascii=False,
+                    indent=4,
+                )
+
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Ошибка сохранения",
+                (
+                    "Не удалось сохранить проект.\n\n"
+                    f"{error}"
+                ),
+            )
+
+            return
+
+        QMessageBox.information(
+            self,
+            "Проект сохранён",
+            (
+                "Проект успешно сохранён.\n\n"
+                f"Файл: {save_path}"
+            ),
+        )
+
+    def open_project(self):
+        """
+        Открывает ранее сохранённый проект.
+        """
+
+        SAVE_DIRECTORY.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        file_name, _selected_filter = (
+            QFileDialog.getOpenFileName(
+                self,
+                "Открыть проект Saphire",
+                str(SAVE_DIRECTORY),
+                (
+                    "Проекты Saphire (*.txt);;"
+                    "Все файлы (*.*)"
+                ),
+            )
+        )
+
+        if not file_name:
+            return
+
+        file_path = Path(file_name)
+
+        try:
+            with file_path.open(
+                "r",
+                encoding="utf-8-sig",
+            ) as file:
+                project_data = json.load(file)
+
+            if not isinstance(
+                project_data,
+                dict,
+            ):
+                raise ValueError(
+                    "Неверный формат файла проекта."
+                )
+
+            contract_number = str(
+                project_data.get(
+                    "contract_number",
+                    "",
+                )
+            )
+
+            self.top_panel.contract_edit.setText(
+                contract_number
+            )
+
+            camera_data = project_data.get(
+                "camera",
+                {},
+            )
+
+            if isinstance(camera_data, dict):
+                try:
+                    self.viewport.yaw = float(
+                        camera_data.get(
+                            "yaw",
+                            self.viewport.yaw,
+                        )
+                    )
+
+                    self.viewport.pitch = float(
+                        camera_data.get(
+                            "pitch",
+                            self.viewport.pitch,
+                        )
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+            model_data = project_data.get(
+                "model"
+            )
+
+            self.viewport.load_model(
+                model_data
+            )
+
+            self.side_panel.radius_button.setChecked(
+                False
+            )
+
+            self.top_panel.database_button.blockSignals(
+                True
+            )
+
+            self.top_panel.database_button.setChecked(
+                False
+            )
+
+            self.top_panel.database_button.setText(
+                "База"
+            )
+
+            self.top_panel.database_button.blockSignals(
+                False
+            )
+
+            self.pages.setCurrentWidget(
+                self.viewport
+            )
+
+            self.viewport.update()
+            self.update_base_information()
+
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Ошибка открытия",
+                (
+                    "Не удалось открыть проект.\n\n"
+                    f"{error}"
+                ),
+            )
+
+            return
+
+        QMessageBox.information(
+            self,
+            "Проект открыт",
+            (
+                "Проект успешно открыт.\n\n"
+                f"Файл: {file_path}"
+            ),
+        )
+
+    def center_on_screen(self):
+        """
+        Помещает окно в центр основного экрана.
+        """
+
+        screen = QApplication.primaryScreen()
+
+        if screen is None:
+            return
+
+        available_geometry = (
+            screen.availableGeometry()
+        )
+
+        window_geometry = (
+            self.frameGeometry()
+        )
+
+        window_geometry.moveCenter(
+            available_geometry.center()
+        )
+
+        self.move(
+            window_geometry.topLeft()
+        )
+
+    def apply_styles(self):
+        """
+        Оформление главного окна.
+        """
+
+        self.setStyleSheet(
+            """
+            QMainWindow {
+                background-color: #edf2f7;
+            }
+
+            QWidget#CentralWidget {
+                background-color: #edf2f7;
+            }
+
+            QWidget#RightContainer {
+                background-color: transparent;
+            }
+
+            QStackedWidget#Pages {
+                background-color: transparent;
+                border: none;
+            }
+
+            QFrame#SidePanel,
+            QFrame#TopPanel {
+                background-color: #ffffff;
+                border: 1px solid #2463eb;
+                border-radius: 5px;
+            }
+
+            QToolButton {
+                background-color: #ffffff;
+                color: #17345d;
+                border: 1px solid #2463eb;
+                border-radius: 4px;
+                padding: 2px;
+            }
+
+            QToolButton:hover {
+                background-color: #e8f1ff;
+                border: 1px solid #1d4ed8;
+            }
+
+            QToolButton:pressed {
+                background-color: #cfe2ff;
+            }
+
+            QToolButton:checked {
+                background-color: #b9d6ff;
+                color: #0b3b82;
+                border: 2px solid #2563eb;
+            }
+
+            QPushButton#MenuButton {
+                background-color: transparent;
+                color: #172033;
+                border: none;
+                border-radius: 4px;
+                padding: 5px 11px;
+                font-family: "Segoe UI";
+                font-size: 13px;
+            }
+
+            QPushButton#MenuButton:hover {
+                background-color: #e8f1ff;
+                color: #174ea6;
+            }
+
+            QPushButton#MenuButton:pressed {
+                background-color: #cfe2ff;
+            }
+
+            QPushButton#MenuButton:checked {
+                background-color: #2463eb;
+                color: #ffffff;
+            }
+
+            QLabel#ContractLabel {
+                color: #27364a;
+                font-family: "Segoe UI";
+                font-size: 12px;
+                padding-left: 6px;
+            }
+
+            QLineEdit#ContractEdit {
+                background-color: #ffffff;
+                color: #172033;
+                border: 1px solid #9aabc0;
+                border-radius: 4px;
+                padding: 3px 8px;
+                selection-background-color: #3b82f6;
+            }
+
+            QLineEdit#ContractEdit:hover {
+                border: 1px solid #5684c2;
+            }
+
+            QLineEdit#ContractEdit:focus {
+                border: 2px solid #2563eb;
+            }
+
+            QOpenGLWidget#Viewport3D {
+                border: 1px solid #2463eb;
+                border-radius: 5px;
+            }
+
+            QFrame#BaseView {
+                background-color: #ffffff;
+                border: 1px solid #2463eb;
+                border-radius: 5px;
+            }
+
+            QLabel#BaseTitle {
+                color: #172033;
+                font-family: "Segoe UI";
+                font-size: 23px;
+                font-weight: 600;
+                border: none;
+                background-color: transparent;
+            }
+
+            QLabel#BasePerimeter {
+                color: #174ea6;
+                font-family: "Segoe UI";
+                font-size: 20px;
+                font-weight: 600;
+                border: none;
+                background-color: transparent;
+                padding-top: 8px;
+                padding-bottom: 8px;
+            }
+
+            QLabel#BaseInformation {
+                color: #35465c;
+                font-family: "Segoe UI";
+                font-size: 14px;
+                border: none;
+                background-color: transparent;
+            }
+
+            QToolTip {
+                background-color: #172033;
+                color: #ffffff;
+                border: 1px solid #315177;
+                padding: 5px;
+            }
+            """
+        )
+
+
+def main():
+    """
+    Точка запуска программы Saphire.
+    """
+
+    app = QApplication(sys.argv)
+
+    app.setApplicationName("Saphire")
+    app.setOrganizationName("Saphire")
+    app.setStyle("Fusion")
+
+    window = MainWindow()
+    window.show()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+.\.venv\Scripts\python.exe -m PyInstaller `
+    --noconfirm `
+    --clean `
+    --onefile `
+    --console `
+    --name "Saphire-debug" `
+    --collect-all OCP `
+    .\Saphire.py
